@@ -331,7 +331,10 @@ class TestExecutor(unittest.TestCase):
             ("SELECT 1 / 0 AS a", ["a"], ZeroDivisionError),
             (
                 exp.select(
-                    exp.alias_(exp.Literal.number(1).div(exp.Literal.number(2), typed=True), "a")
+                    exp.alias_(
+                        exp.Literal.number(1).div(exp.Literal.number(2), typed=True),
+                        "a",
+                    )
                 ),
                 ["a"],
                 [
@@ -613,10 +616,10 @@ class TestExecutor(unittest.TestCase):
             ("CONCAT('a', 'b')", "ab"),
             ("CONCAT('a', NULL)", None),
             ("CONCAT_WS('_', 'a', 'b')", "a_b"),
-            ("STR_POSITION('bar', 'foobarbar')", 4),
-            ("STR_POSITION('bar', 'foobarbar', 5)", 7),
-            ("STR_POSITION(NULL, 'foobarbar')", None),
-            ("STR_POSITION('bar', NULL)", None),
+            ("STR_POSITION('foobarbar', 'bar')", 4),
+            ("STR_POSITION('foobarbar', 'bar', 5)", 7),
+            ("STR_POSITION('foobarbar', NULL)", None),
+            ("STR_POSITION(NULL, 'bar')", None),
             ("UPPER('foo')", "FOO"),
             ("UPPER(NULL)", None),
             ("LOWER('FOO')", "foo"),
@@ -713,7 +716,10 @@ class TestExecutor(unittest.TestCase):
                 "UNIXTOTIME(1659981729)",
                 datetime.datetime(2022, 8, 8, 18, 2, 9, tzinfo=datetime.timezone.utc),
             ),
-            ("TIMESTRTOTIME('2013-04-05 01:02:03')", datetime.datetime(2013, 4, 5, 1, 2, 3)),
+            (
+                "TIMESTRTOTIME('2013-04-05 01:02:03')",
+                datetime.datetime(2013, 4, 5, 1, 2, 3),
+            ),
             (
                 "UNIXTOTIME(40 * 365 * 86400)",
                 datetime.datetime(2009, 12, 22, 00, 00, 00, tzinfo=datetime.timezone.utc),
@@ -727,6 +733,12 @@ class TestExecutor(unittest.TestCase):
             with self.subTest(sql):
                 result = execute(f"SELECT {sql}")
                 self.assertEqual(result.rows, [(expected,)])
+
+        result = execute(
+            "WITH t AS (SELECT 'a' AS c1, 'b' AS c2) SELECT NVL(c1, c2) FROM t",
+            dialect="oracle",
+        )
+        self.assertEqual(result.rows, [("a",)])
 
     def test_case_sensitivity(self):
         result = execute("SELECT A AS A FROM X", tables={"x": [{"a": 1}]})
@@ -879,3 +891,13 @@ class TestExecutor(unittest.TestCase):
             "avg_bill_length",
             "avg_bill_depth",
         ]
+
+    def test_table_to_pylist(self):
+        columns = ["id", "product", "price"]
+        rows = [[1, "Shirt", 20.0], [2, "Shoes", 60.0]]
+        table = Table(columns=columns, rows=rows)
+        expected = [
+            {"id": 1, "product": "Shirt", "price": 20.0},
+            {"id": 2, "product": "Shoes", "price": 60.0},
+        ]
+        self.assertEqual(table.to_pylist(), expected)

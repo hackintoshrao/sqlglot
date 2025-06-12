@@ -40,6 +40,7 @@ class Doris(MySQL):
 
     class Generator(MySQL.Generator):
         LAST_DAY_SUPPORTS_DATE_PART = False
+        VARCHAR_REQUIRES_SIZE = False
 
         TYPE_MAPPING = {
             **MySQL.Generator.TYPE_MAPPING,
@@ -58,11 +59,14 @@ class Doris(MySQL):
             exp.ArgMax: rename_func("MAX_BY"),
             exp.ArgMin: rename_func("MIN_BY"),
             exp.ArrayAgg: rename_func("COLLECT_LIST"),
+            exp.ArrayToString: rename_func("ARRAY_JOIN"),
             exp.ArrayUniqueAgg: rename_func("COLLECT_SET"),
             exp.CurrentTimestamp: lambda self, _: self.func("NOW"),
             exp.DateTrunc: lambda self, e: self.func("DATE_TRUNC", e.this, unit_to_str(e)),
             exp.GroupConcat: lambda self, e: self.func(
-                "GROUP_CONCAT", e.this, e.args.get("separator") or exp.Literal.string(",")
+                "GROUP_CONCAT",
+                e.this,
+                e.args.get("separator") or exp.Literal.string(","),
             ),
             exp.JSONExtractScalar: lambda self, e: self.func("JSON_EXTRACT", e.this, e.expression),
             exp.Lag: _lag_lead_sql,
