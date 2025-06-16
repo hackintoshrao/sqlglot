@@ -27,11 +27,14 @@ from sqlglot.expressions import (
     cast as cast,
     column as column,
     condition as condition,
+    delete as delete,
     except_ as except_,
     from_ as from_,
     func as func,
+    insert as insert,
     intersect as intersect,
     maybe_parse as maybe_parse,
+    merge as merge,
     not_ as not_,
     or_ as or_,
     select as select,
@@ -45,7 +48,11 @@ from sqlglot.expressions import (
 from sqlglot.generator import Generator as Generator
 from sqlglot.parser import Parser as Parser
 from sqlglot.schema import MappingSchema as MappingSchema, Schema as Schema
-from sqlglot.tokens import Token as Token, Tokenizer as Tokenizer, TokenType as TokenType
+from sqlglot.tokens import (
+    Token as Token,
+    Tokenizer as Tokenizer,
+    TokenType as TokenType,
+)
 
 if t.TYPE_CHECKING:
     from sqlglot._typing import E
@@ -129,12 +136,10 @@ def parse_one(
     """
 
     dialect = Dialect.get_or_raise(read or dialect)
-
     if into:
         result = dialect.parse_into(into, sql, **opts)
     else:
         result = dialect.parse(sql, **opts)
-
     for expression in result:
         if not expression:
             raise ParseError(f"No expression was parsed from '{sql}'")

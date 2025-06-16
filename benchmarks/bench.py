@@ -12,7 +12,7 @@ import numpy as np
 # import moz_sql_parser
 # import sqloxide
 # import sqlparse
-import sqltree
+# import sqltree
 
 import sqlglot
 
@@ -203,7 +203,7 @@ libs = [
     "sqlglot",
     "sqlglotrs",
     # "sqlfluff",
-    "sqltree",
+    # "sqltree",
     # "sqlparse",
     # "moz_sql_parser",
     # "sqloxide",

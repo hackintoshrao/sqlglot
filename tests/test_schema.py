@@ -181,7 +181,8 @@ class TestSchema(unittest.TestCase):
             exp.DataType.Type.VARCHAR,
         )
         self.assertEqual(
-            schema.get_column_type(exp.table_("b", db="a"), "c").this, exp.DataType.Type.VARCHAR
+            schema.get_column_type(exp.table_("b", db="a"), "c").this,
+            exp.DataType.Type.VARCHAR,
         )
         schema = MappingSchema({"a": {"b": {"c": {"d": "varchar"}}}})
         self.assertEqual(
@@ -202,11 +203,11 @@ class TestSchema(unittest.TestCase):
             dialect="clickhouse",
         )
 
-        table_z = exp.table_("z", db="y", catalog="x")
+        table_z = exp.table_("Z", db="y", catalog="x")
         table_w = exp.table_("w", db="y", catalog="x")
 
         self.assertEqual(schema.column_names(table_z), ["a", "B"])
-        self.assertEqual(schema.column_names(table_w), ["c"])
+        self.assertEqual(schema.column_names(table_w), ["C"])
 
         schema = MappingSchema(schema={"x": {"`y`": "INT"}}, dialect="clickhouse")
         self.assertEqual(schema.column_names(exp.table_("x")), ["y"])
@@ -228,7 +229,8 @@ class TestSchema(unittest.TestCase):
         # Note: T-SQL is case-insensitive by default, so `fo` in clickhouse will match the normalized table name
         schema = MappingSchema(schema={"[Fo]": {"x": "int"}}, dialect="tsql")
         self.assertEqual(
-            schema.column_names("[Fo]"), schema.column_names("`fo`", dialect="clickhouse")
+            schema.column_names("[Fo]"),
+            schema.column_names("`fo`", dialect="clickhouse"),
         )
 
         # Check that all column identifiers are normalized to lowercase for BigQuery, even quoted

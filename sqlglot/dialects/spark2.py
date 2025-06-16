@@ -12,14 +12,22 @@ from sqlglot.dialects.dialect import (
     trim_sql,
     unit_to_str,
 )
+from typing import List
 from sqlglot.dialects.hive import Hive
-from sqlglot.helper import seq_get
+from sqlglot.helper import seq_get, ensure_list
+from sqlglot.tokens import TokenType
 from sqlglot.transforms import (
     preprocess,
     remove_unique_constraints,
     ctas_with_tmp_tables_to_create_tmp_view,
     move_schema_columns_to_partitioned_by,
 )
+from sqlglot.parser import build_coalesce
+
+if t.TYPE_CHECKING:
+    from sqlglot._typing import E
+
+    from sqlglot.optimizer.annotate_types import TypeAnnotator
 
 
 def _map_sql(self: Spark2.Generator, expression: exp.Map) -> str:
@@ -98,7 +106,9 @@ def _unqualify_pivot_columns(expression: exp.Expression) -> exp.Expression:
         SELECT * FROM tbl PIVOT(SUM(tbl.sales) FOR quarter IN ('Q1', 'Q1'))
     """
     if isinstance(expression, exp.Pivot):
-        expression.set("field", transforms.unqualify_columns(expression.args["field"]))
+        expression.set(
+            "fields", [transforms.unqualify_columns(field) for field in expression.fields]
+        )
 
     return expression
 
@@ -110,7 +120,114 @@ def temporary_storage_provider(expression: exp.Expression) -> exp.Expression:
     return expression
 
 
+def _annotate_by_similar_args(
+    self: TypeAnnotator,
+    expression: E,
+    *args: str,
+    target_type: exp.DataType | exp.DataType.Type,
+) -> E:
+    """
+    Infers the type of the expression according to the following rules:
+    - If all args are of the same type OR any arg is of target_type, the expr is inferred as such
+    - If any arg is of UNKNOWN type and none of target_type, the expr is inferred as UNKNOWN
+    """
+    self._annotate_args(expression)
+
+    expressions: t.List[exp.Expression] = []
+    for arg in args:
+        arg_expr = expression.args.get(arg)
+        expressions.extend(expr for expr in ensure_list(arg_expr) if expr)
+
+    last_datatype = None
+
+    has_unknown = False
+    for expr in expressions:
+        if expr.is_type(exp.DataType.Type.UNKNOWN):
+            has_unknown = True
+        elif expr.is_type(target_type):
+            has_unknown = False
+            last_datatype = target_type
+            break
+        else:
+            last_datatype = expr.type
+
+    self._set_type(expression, exp.DataType.Type.UNKNOWN if has_unknown else last_datatype)
+    return expression
+
+
+def _parse_is_null_functions(args: List[exp.Expression], func_name: str):
+    """
+    Unified parser method for `isnull` and `isnotnull` functions.
+
+    Args:
+        args (List[exp.Expression]): List of arguments passed to the function.
+        func_name (str): The name of the function (e.g., "isnull" or "isnotnull").
+
+    Returns:
+        exp.Expression: An AST node representing the corresponding IS NULL or IS NOT NULL condition.
+    """
+    if not args or len(args) != 1:
+        raise ValueError(f"{func_name.upper()} function expects exactly one argument.")
+
+    if func_name.lower() == "isnull":
+        return exp.Is(this=seq_get(args, 0), expression=exp.Null())
+    elif func_name.lower() == "isnotnull":
+        return exp.Not(this=exp.Is(this=seq_get(args, 0), expression=exp.Null()))
+    else:
+        raise ValueError(f"Unsupported function name: {func_name}")
+
+
+# Newly added
+def _build_array_slice(args: list) -> exp.ArraySlice:
+    """
+    Parses arguments for the SLICE function and constructs an ArraySlice expression.
+
+    Args:
+        args (list): List of arguments passed to the SLICE function.
+
+    Returns:
+        exp.ArraySlice: The constructed ArraySlice expression.
+
+    Raises:
+        ValueError: If required arguments are missing.
+    """
+    this = seq_get(args, 0)
+    from_index = seq_get(args, 1)
+    to_index = seq_get(args, 2)
+
+    if this is None:
+        raise ValueError("SLICE function requires a valid array to slice ('this').")
+
+    if from_index is None:
+        raise ValueError("SLICE function requires a valid 'fromIndex' argument.")
+
+    if to_index is None:
+        raise ValueError("SLICE function requires a valid 'to' argument.")
+
+    # Construct the ArraySlice expression
+    return exp.ArraySlice(this=this, fromIndex=from_index, to=to_index + from_index)
+
+
 class Spark2(Hive):
+    ANNOTATORS = {
+        **Hive.ANNOTATORS,
+        exp.Substring: lambda self, e: self._annotate_by_args(e, "this"),
+        exp.Concat: lambda self, e: _annotate_by_similar_args(
+            self, e, "expressions", target_type=exp.DataType.Type.TEXT
+        ),
+        exp.Pad: lambda self, e: _annotate_by_similar_args(
+            self, e, "this", "fill_pattern", target_type=exp.DataType.Type.TEXT
+        ),
+    }
+
+    class Tokenizer(Hive.Tokenizer):
+        HEX_STRINGS = [("X'", "'"), ("x'", "'")]
+
+        KEYWORDS = {
+            **Hive.Tokenizer.KEYWORDS,
+            "TIMESTAMP": TokenType.TIMESTAMPTZ,
+        }
+
     class Parser(Hive.Parser):
         TRIM_PATTERN_FIRST = True
 
@@ -118,25 +235,44 @@ class Spark2(Hive):
             **Hive.Parser.FUNCTIONS,
             "AGGREGATE": exp.Reduce.from_arg_list,
             "APPROX_PERCENTILE": exp.ApproxQuantile.from_arg_list,
+            "BIGINT": lambda args: exp.Cast(
+                this=seq_get(args, 0), to=exp.DataType.build(exp.DataType.Type.BIGINT)
+            ),
             "BOOLEAN": _build_as_cast("boolean"),
+            "CURDATE": exp.CurrentDate.from_arg_list,
             "DATE": _build_as_cast("date"),
             "DATE_TRUNC": lambda args: exp.TimestampTrunc(
                 this=seq_get(args, 1), unit=exp.var(seq_get(args, 0))
             ),
+            "DATE_PART": lambda args: exp.Extract(
+                this=seq_get(args, 0), expression=seq_get(args, 1)
+            ),
             "DAYOFMONTH": lambda args: exp.DayOfMonth(this=exp.TsOrDsToDate(this=seq_get(args, 0))),
             "DAYOFWEEK": lambda args: exp.DayOfWeek(this=exp.TsOrDsToDate(this=seq_get(args, 0))),
             "DAYOFYEAR": lambda args: exp.DayOfYear(this=exp.TsOrDsToDate(this=seq_get(args, 0))),
+            "DAY_OF_YEAR": lambda args: exp.DayOfYear(this=exp.TsOrDsToDate(this=seq_get(args, 0))),
             "DOUBLE": _build_as_cast("double"),
             "FLOAT": _build_as_cast("float"),
-            "FROM_UTC_TIMESTAMP": lambda args: exp.AtTimeZone(
-                this=exp.cast(seq_get(args, 0) or exp.Var(this=""), exp.DataType.Type.TIMESTAMP),
+            "FROM_UTC_TIMESTAMP": lambda args, dialect: exp.AtTimeZone(
+                this=exp.cast(
+                    seq_get(args, 0) or exp.Var(this=""),
+                    exp.DataType.Type.TIMESTAMP,
+                    dialect=dialect,
+                ),
                 zone=seq_get(args, 1),
             ),
+            "GET": lambda args: exp.Bracket(
+                this=seq_get(args, 0), expressions=[seq_get(args, 1)], offset=0, safe=True
+            ),
             "INT": _build_as_cast("int"),
+            "ISNULL": lambda args: _parse_is_null_functions(args, "isnull"),
+            "ISNOTNULL": lambda args: _parse_is_null_functions(args, "isnotnull"),
             "MAP_FROM_ARRAYS": exp.Map.from_arg_list,
+            "NVL": lambda args: build_coalesce(args, is_nvl=True),
             "RLIKE": exp.RegexpLike.from_arg_list,
             "SHIFTLEFT": binary_from_function(exp.BitwiseLeftShift),
             "SHIFTRIGHT": binary_from_function(exp.BitwiseRightShift),
+            "SLICE": _build_array_slice,
             "STRING": _build_as_cast("string"),
             "TIMESTAMP": _build_as_cast("timestamp"),
             "TO_TIMESTAMP": lambda args: (
@@ -144,9 +280,15 @@ class Spark2(Hive):
                 if len(args) == 1
                 else build_formatted_time(exp.StrToTime, "spark")(args)
             ),
-            "TO_UNIX_TIMESTAMP": exp.StrToUnix.from_arg_list,
-            "TO_UTC_TIMESTAMP": lambda args: exp.FromTimeZone(
-                this=exp.cast(seq_get(args, 0) or exp.Var(this=""), exp.DataType.Type.TIMESTAMP),
+            "TO_UNIX_TIMESTAMP": lambda args: build_formatted_time(exp.StrToUnix, "spark", False)(
+                args
+            ),
+            "TO_UTC_TIMESTAMP": lambda args, dialect: exp.FromTimeZone(
+                this=exp.cast(
+                    seq_get(args, 0) or exp.Var(this=""),
+                    exp.DataType.Type.TIMESTAMP,
+                    dialect=dialect,
+                ),
                 zone=seq_get(args, 1),
             ),
             "TRUNC": lambda args: exp.DateTrunc(unit=seq_get(args, 1), this=seq_get(args, 0)),
@@ -165,9 +307,6 @@ class Spark2(Hive):
             "SHUFFLE_REPLICATE_NL": lambda self: self._parse_join_hint("SHUFFLE_REPLICATE_NL"),
         }
 
-        def _parse_add_column(self) -> t.Optional[exp.Expression]:
-            return self._match_text_seq("ADD", "COLUMNS") and self._parse_schema()
-
         def _parse_drop_column(self) -> t.Optional[exp.Drop | exp.Command]:
             return self._match_text_seq("DROP", "COLUMNS") and self.expression(
                 exp.Drop, this=self._parse_schema(), kind="COLUMNS"
@@ -175,13 +314,17 @@ class Spark2(Hive):
 
         def _pivot_column_names(self, aggregations: t.List[exp.Expression]) -> t.List[str]:
             if len(aggregations) == 1:
-                return [""]
+                return []
             return pivot_column_names(aggregations, dialect="spark")
 
     class Generator(Hive.Generator):
         QUERY_HINTS = True
         NVL2_SUPPORTED = True
         CAN_IMPLEMENT_ARRAY_ANY = True
+
+        def coalesce_sql(self, expression: exp.Coalesce) -> str:
+            func_name = "NVL" if expression.args.get("is_nvl") else "COALESCE"
+            return rename_func(func_name)(self, expression)
 
         PROPERTIES_LOCATION = {
             **Hive.Generator.PROPERTIES_LOCATION,
@@ -194,6 +337,7 @@ class Spark2(Hive):
         TRANSFORMS = {
             **Hive.Generator.TRANSFORMS,
             exp.ApproxDistinct: rename_func("APPROX_COUNT_DISTINCT"),
+            exp.Array: rename_func("ARRAY"),
             exp.ArraySum: lambda self,
             e: f"AGGREGATE({self.sql(e, 'this')}, 0, (acc, x) -> acc + x, acc -> acc)",
             exp.ArrayToString: rename_func("ARRAY_JOIN"),
@@ -211,10 +355,14 @@ class Spark2(Hive):
                     move_schema_columns_to_partitioned_by,
                 ]
             ),
+            exp.Coalesce: coalesce_sql,
+            exp.Contains: rename_func("CONTAINS"),
             exp.DateFromParts: rename_func("MAKE_DATE"),
             exp.DateTrunc: lambda self, e: self.func("TRUNC", e.this, unit_to_str(e)),
             exp.DayOfMonth: rename_func("DAYOFMONTH"),
             exp.DayOfWeek: rename_func("DAYOFWEEK"),
+            # (DAY_OF_WEEK(datetime) % 7) + 1 is equivalent to DAYOFWEEK_ISO(datetime)
+            exp.DayOfWeekIso: lambda self, e: f"(({self.func('DAYOFWEEK', e.this)} % 7) + 1)",
             exp.DayOfYear: rename_func("DAYOFYEAR"),
             exp.FileFormatProperty: lambda self, e: f"USING {e.name.upper()}",
             exp.From: transforms.preprocess([_unalias_pivot]),
@@ -225,6 +373,7 @@ class Spark2(Hive):
             exp.LogicalOr: rename_func("BOOL_OR"),
             exp.Map: _map_sql,
             exp.Pivot: transforms.preprocess([_unqualify_pivot_columns]),
+            exp.Pow: rename_func("POWER"),
             exp.Reduce: rename_func("AGGREGATE"),
             exp.RegexpReplace: lambda self, e: self.func(
                 "REGEXP_REPLACE",
@@ -233,9 +382,26 @@ class Spark2(Hive):
                 e.args["replacement"],
                 e.args.get("position"),
             ),
+            exp.Select: transforms.preprocess(
+                [
+                    transforms.eliminate_qualify,
+                    transforms.eliminate_distinct_on,
+                    transforms.unnest_to_explode,
+                    transforms.any_to_exists,
+                ]
+            ),
+            exp.SHA2: rename_func("SHA2"),
+            exp.StrToUnix: rename_func("TO_UNIX_TIMESTAMP"),
+            exp.ArraySlice: lambda self, e: self.func(
+                "SLICE",
+                e.args.get("this"),
+                e.args.get("fromIndex"),
+                e.args.get("to") - e.args.get("fromIndex"),
+            ),
             exp.StrToDate: _str_to_date,
             exp.StrToTime: lambda self, e: self.func("TO_TIMESTAMP", e.this, self.format_time(e)),
             exp.TimestampTrunc: lambda self, e: self.func("DATE_TRUNC", unit_to_str(e), e.this),
+            exp.TimeToUnix: rename_func("TO_UNIX_TIMESTAMP"),
             exp.Trim: trim_sql,
             exp.UnixToTime: _unix_to_time_sql,
             exp.VariancePop: rename_func("VAR_POP"),
@@ -260,7 +426,9 @@ class Spark2(Hive):
 
         def cast_sql(self, expression: exp.Cast, safe_prefix: t.Optional[str] = None) -> str:
             arg = expression.this
-            is_json_extract = isinstance(arg, (exp.JSONExtract, exp.JSONExtractScalar))
+            is_json_extract = isinstance(
+                arg, (exp.JSONExtract, exp.JSONExtractScalar)
+            ) and not arg.args.get("variant_extract")
 
             # We can't use a non-nested type (eg. STRING) as a schema
             if expression.to.args.get("nested") and (is_parse_json(arg) or is_json_extract):
@@ -282,6 +450,3 @@ class Spark2(Hive):
                     else sep
                 ),
             )
-
-    class Tokenizer(Hive.Tokenizer):
-        HEX_STRINGS = [("X'", "'"), ("x'", "'")]

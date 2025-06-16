@@ -1,13 +1,25 @@
 5;
 INT;
 
+-5;
+INT;
+
+~5;
+INT;
+
+(5);
+INT;
+
 5.3;
 DOUBLE;
 
 'bla';
 VARCHAR;
 
-True;
+true;
+bool;
+
+not true;
 bool;
 
 false;
@@ -15,6 +27,13 @@ bool;
 
 null;
 null;
+
+null and false;
+bool;
+
+null + 1;
+int;
+
 CASE WHEN x THEN NULL ELSE 1 END;
 INT;
 
@@ -67,3 +86,9 @@ TIME;
 # dialect: bigquery
 EXTRACT(day from x);
 INT;
+
+CASE WHEN x THEN CAST(y AS DECIMAL(18, 2)) ELSE NULL END;
+DECIMAL(18,2);
+
+CASE WHEN x THEN NULL ELSE CAST(y AS DECIMAL(18, 2)) END;
+DECIMAL(18,2);
